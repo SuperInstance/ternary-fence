@@ -55,6 +55,17 @@ impl Fence {
     }
 
     /// Get the fence's unique identifier.
+    /// Ready a pooled fence for reuse. If clones are still held elsewhere,
+    /// they keep the old state and this becomes a new fence with a new id,
+    /// so a waiter is never reset.
+    fn recycle(&mut self) {
+        if Arc::strong_count(&self.state) > 1 {
+            *self = Fence::with_label(std::mem::take(&mut self.label));
+        } else {
+            self.reset();
+        }
+    }
+
     pub fn id(&self) -> FenceId {
         self.id
     }
@@ -82,14 +93,20 @@ impl Fence {
     }
 
     /// Wait with a timeout. Returns `Ok(())` if signaled, `Err(())` on timeout.
+    #[allow(clippy::result_unit_err)] // kept: callers match on it
     pub fn wait_timeout(&self, timeout: Duration) -> Result<(), ()> {
         let (lock, cvar) = &*self.state;
         let mut state = lock.lock().unwrap();
-        let deadline = Instant::now() + timeout;
+        // A deadline past what Instant can hold means no deadline.
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             if !matches!(*state, FenceState::Unsignaled) {
                 return Ok(());
             }
+            let Some(deadline) = deadline else {
+                state = cvar.wait(state).unwrap();
+                continue;
+            };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(());
@@ -164,8 +181,8 @@ impl FencePool {
     /// Acquire a fence from the pool. Creates a new one if the pool is empty.
     pub fn acquire(&self) -> Fence {
         let mut pool = self.pool.lock().unwrap();
-        if let Some(fence) = pool.pop() {
-            fence.reset();
+        if let Some(mut fence) = pool.pop() {
+            fence.recycle();
             self.reused_count.fetch_add(1, Ordering::SeqCst);
             fence
         } else {
@@ -178,7 +195,7 @@ impl FencePool {
     pub fn acquire_labeled(&self, label: impl Into<String>) -> Fence {
         let mut pool = self.pool.lock().unwrap();
         if let Some(mut fence) = pool.pop() {
-            fence.reset();
+            fence.recycle();
             fence.label = label.into();
             self.reused_count.fetch_add(1, Ordering::SeqCst);
             fence
@@ -333,12 +350,21 @@ impl FenceManager {
     }
 
     /// Get the status of a fence.
+    /// The status as the fence itself shows it, however it was signalled.
+    fn status_of(fence: &Fence, stored: FenceStatus) -> FenceStatus {
+        match (fence.is_signaled(), stored) {
+            (true, _) => FenceStatus::Completed,
+            (false, FenceStatus::TimedOut) => FenceStatus::TimedOut,
+            (false, _) => FenceStatus::Active,
+        }
+    }
+
     pub fn get_status(&self, id: FenceId) -> Option<FenceStatus> {
         self.fences
             .lock()
             .unwrap()
             .get(&id)
-            .map(|(_, status)| *status)
+            .map(|(fence, status)| Self::status_of(fence, *status))
     }
 
     /// Get the number of active (uncompleted) fences.
@@ -347,7 +373,7 @@ impl FenceManager {
             .lock()
             .unwrap()
             .values()
-            .filter(|(_, s)| *s == FenceStatus::Active)
+            .filter(|(f, s)| Self::status_of(f, *s) == FenceStatus::Active)
             .count()
     }
 
@@ -357,7 +383,7 @@ impl FenceManager {
             .lock()
             .unwrap()
             .values()
-            .filter(|(_, s)| *s == FenceStatus::Completed)
+            .filter(|(f, s)| Self::status_of(f, *s) == FenceStatus::Completed)
             .count()
     }
 
@@ -371,7 +397,7 @@ impl FenceManager {
         let mut fences = self.fences.lock().unwrap();
         let completed: Vec<FenceId> = fences
             .iter()
-            .filter(|(_, (_, s))| *s == FenceStatus::Completed)
+            .filter(|(_, (f, s))| Self::status_of(f, *s) == FenceStatus::Completed)
             .map(|(id, _)| *id)
             .collect();
 
@@ -472,6 +498,7 @@ impl ProducerConsumer {
     }
 
     /// Wait for the producer with a timeout.
+    #[allow(clippy::result_unit_err)] // kept: callers match on it
     pub fn wait_producer_timeout(&self, timeout: Duration) -> Result<(), ()> {
         if let Some(ref fence) = self.producer_fence {
             fence.wait_timeout(timeout)
