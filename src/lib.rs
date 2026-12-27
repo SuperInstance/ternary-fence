@@ -5,8 +5,8 @@
 //! timeout handling, and producer-consumer ordering patterns.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Unique identifier for a fence.
@@ -784,10 +784,10 @@ mod tests {
 
         // Wait for the first two (they'll be signaled by the thread)
         handle.join().unwrap();
-        
+
         // Signal f3
         mgr.signal_fence(f3.id());
-        
+
         mgr.wait_all();
         assert_eq!(mgr.active_count(), 0);
         assert_eq!(mgr.completed_count(), 3);
@@ -796,13 +796,13 @@ mod tests {
     #[test]
     fn test_fence_reset_and_reuse() {
         let fence = Fence::new();
-        
+
         fence.signal();
         assert!(fence.is_signaled());
-        
+
         fence.reset();
         assert!(!fence.is_signaled());
-        
+
         // Should block again
         fence.signal();
         assert!(fence.is_signaled());
@@ -838,21 +838,21 @@ mod tests {
     #[test]
     fn test_fence_pool_stats() {
         let pool = FencePool::new();
-        
+
         let f1 = pool.acquire();
         let f2 = pool.acquire();
         pool.release(f1);
         pool.release(f2);
-        
+
         let f3 = pool.acquire();
         let f4 = pool.acquire();
         let f5 = pool.acquire();
-        
+
         assert_eq!(pool.created_count(), 3); // 2 new initially, then 1 more
         assert_eq!(pool.reused_count(), 2);
         assert_eq!(pool.total_acquisitions(), 5);
         assert_eq!(pool.available(), 0);
-        
+
         pool.release(f3);
         pool.release(f4);
         pool.release(f5);
